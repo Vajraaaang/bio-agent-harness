@@ -413,11 +413,14 @@ class ExecutionDAG:
             raise ValueError("Duplicate run attempt")
         _sync_directory(self.root.parent)
 
+    @property
+    def output_workspace(self) -> Path:
+        state = self.root.parent
+        return state.parent if state.name == ".devharness-daemon" else state
+
     def _output_file(self, reference: str) -> tuple[int, int, int] | None:
         """Local identity only. A digest cannot distinguish independent equal results."""
-        workspace = self.root.parent
-        if workspace.name == ".devharness-daemon":
-            workspace = workspace.parent
+        workspace = self.output_workspace
         if not reference or "\x00" in reference:
             return None
         try:
@@ -450,8 +453,30 @@ class ExecutionDAG:
             raise ValueError("Duplicate staged artifact")
         _sync_directory(self.root.parent)
 
+    def _verify_output_identity(self, data: dict[str, Any]) -> None:
+        """Check the retained declaration without inferring identity from equal bytes."""
+        recorded = data.get("file_identity")
+        if not recorded:
+            return  # Older declarations still undergo the unpublished alias check.
+        path = data["registration"]["relative_path"]
+        if self._output_file(path) != tuple(recorded):
+            raise PermissionError("Unpublished or replaced run output")
+        target = (self.output_workspace / path).resolve(strict=True)
+        if not target.is_relative_to(self.output_workspace):
+            raise PermissionError("Unpublished or replaced run output")
+        if (
+            target.is_file()
+            and self._hash_regular_streaming(target.parent, target.name)
+            != data["registration"]["sha256"]
+        ):
+            raise PermissionError("Unpublished or changed run output")
+
     def check_unpublished_inputs(
-        self, references: set[str], published: set[tuple[str, str, str]]
+        self,
+        references: set[str],
+        published: set[tuple[str, str, str]],
+        *,
+        verify: set[tuple[str, str, str]] | None = None,
     ) -> None:
         files = {key for ref in references if (key := self._output_file(ref)) is not None}
         for path in self.root.parent.glob(".output-*"):
@@ -465,6 +490,8 @@ class ExecutionDAG:
             artifact = data["registration"]
             identity = (data["run_id"], artifact["artifact_id"], artifact["relative_path"])
             if identity in published:
+                if verify and identity in verify:
+                    self._verify_output_identity(data)
                 continue
             # Older declarations lack a stored file identity. Always check the
             # retained path as well, including hard links and normalized aliases.

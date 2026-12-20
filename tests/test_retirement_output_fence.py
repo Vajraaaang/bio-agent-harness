@@ -12,7 +12,7 @@ from zipfile import ZipFile
 import pytest
 
 from devharness.custody.canonical import sha256_file
-from devharness.custody.dag import ExecutionDAG
+from devharness.custody.dag import PENDING, ExecutionDAG
 from devharness.custody.ledger import CustodyLedger
 from devharness.custody.policy import init_workspace_policy
 from devharness.interfaces.studio_report import build_session_package_zip, build_session_report
@@ -146,8 +146,9 @@ def test_new_run_cannot_republish_abandoned_file(tmp_path: Path, cut: str, alias
     t.check_export()
 
 
+@pytest.mark.parametrize("stage", ["run_completed", "dag_publication"])
 def test_commit_rechecks_file_alias_after_declaration(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str
 ) -> None:
     t = Case(tmp_path.resolve() / "ws")
     t.interrupt("failed")
@@ -158,7 +159,7 @@ def test_commit_rechecks_file_alias_after_declaration(
     append = t.ledger.append_event
 
     def swap(conn: sqlite3.Connection, **kw: Any) -> tuple[int, str]:
-        if kw["kind"] == "run_completed":
+        if kw["kind"] == stage:
             t.path.unlink()
             os.link(t.first, t.path)
         return append(conn, **kw)
@@ -190,3 +191,61 @@ def test_receipt_alone_cannot_reclaim_abandoned_id(tmp_path: Path) -> None:
             ).fetchone()[0]
             == 0
         )
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_post_commit_restart_preserves_pending_identity(tmp_path: Path, swap: bool) -> None:
+    t = Case(tmp_path.resolve() / "ws")
+    t.interrupt("failed")
+    before = t.dag.head()
+    t.aid = "independent_table"
+    t.path = t.workspace / "independent.csv"
+    shutil.copyfile(t.first, t.path)
+    with pytest.MonkeyPatch.context() as patch:
+
+        def interrupt(*args: object) -> None:
+            raise OSError("after SQL commit")
+
+        patch.setattr(t.dag, "_complete", interrupt)
+        with pytest.raises(OSError, match="after SQL commit"):
+            t.runner.execute_tier1(t.request)
+    marker = t.dag.root / PENDING
+    raw = marker.read_bytes()
+    assert t.dag.root_file.read_text().strip() == before
+    if swap:
+        t.first.replace(t.path)
+        for _ in range(2):
+            with pytest.raises(PermissionError, match="Unpublished"):
+                CustodyLedger(t.ledger.db_path)
+            assert marker.read_bytes() == raw and t.dag.root_file.read_text().strip() == before
+        return
+    recovered = CustodyLedger(t.ledger.db_path)
+    assert recovered.verify_workspace(t.dag)[2:] == (2, 0)
+    assert not marker.exists()
+    assert CustodyLedger(t.ledger.db_path).verify_chain() == recovered.verify_chain()
+    t.check_export()
+
+
+def test_direct_input_and_current_output_recheck_equal_bytes(tmp_path: Path) -> None:
+    t = Case(tmp_path.resolve() / "ws")
+    t.interrupt("failed")
+    for ref in (t.first.name, t.aid, str(t.first), "  ./previous.csv  "):
+        with pytest.raises(PermissionError, match="Unpublished"):
+            t.ledger.require_no_unpublished_input(ref)
+    t.aid = "independent_table"
+    t.path = t.workspace / "fresh.csv"
+    shutil.copyfile(t.first, t.path)
+    t.ledger.require_no_unpublished_input(str(t.path))
+    fresh = t.runner.execute_tier1(t.request)
+    assert fresh.status == "completed"
+    before = t.ledger.verify_workspace(t.dag)
+    with t.ledger.transaction() as conn:
+        t.ledger.require_current_run_outputs(conn, fresh.run_id)
+        t.ledger.require_no_unpublished_input(t.aid, conn=conn)
+        t.first.replace(t.path)
+        with pytest.raises(PermissionError, match="Unpublished"):
+            t.ledger.require_current_run_outputs(conn, fresh.run_id)
+        for ref in (t.aid, t.path.name, str(t.path)):
+            with pytest.raises(PermissionError, match="Unpublished"):
+                t.ledger.require_no_unpublished_input(ref, conn=conn)
+    assert t.ledger.verify_workspace(t.dag) == before

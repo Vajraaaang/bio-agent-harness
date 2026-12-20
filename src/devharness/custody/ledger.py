@@ -1389,10 +1389,21 @@ class CustodyLedger:
             or last["payload_json"] != canonical_json_str(intent.model_dump())
         ):
             raise ValueError("Divergent DAG publication history")
+        self._check_pending_publication(conn, intent)
+        return True
+
+    def _check_pending_publication(
+        self, conn: sqlite3.Connection, intent: PublicationIntent
+    ) -> None:
+        """Same final check before SQL commit and before installing a recovered intent."""
         check_pending(
             conn, self._verification_dag, intent, partial(self.branch_visible_run_ids, conn=conn)
         )
-        return True
+        for (raw,) in conn.execute(
+            "SELECT payload_json FROM events WHERE seq>? AND seq<=? AND kind='run_completed'",
+            (intent.before_seq, intent.last_seq),
+        ):
+            self.require_current_run_outputs(conn, parse_strict_json(raw)["run_id"])
 
     def _check_publication(self, conn: sqlite3.Connection, *, writable: bool) -> None:
         # Pin the WAL snapshot before checking the fence, including for deferred readers.
@@ -1439,12 +1450,7 @@ class CustodyLedger:
                         kind="dag_publication",
                         payload=intent.model_dump(),
                     )
-                    check_pending(
-                        conn,
-                        self._verification_dag,
-                        intent,
-                        partial(self.branch_visible_run_ids, conn=conn),
-                    )
+                    self._check_pending_publication(conn, intent)
             acknowledged = True
             if publication.record is not None:
                 publication.record.commit()
@@ -3171,6 +3177,45 @@ class CustodyLedger:
                 "AND e.edge_use='compute'"
             )
         }
+
+    def require_current_run_outputs(self, conn: sqlite3.Connection, run_id: str) -> None:
+        """A published receipt cannot lend authority to a replacement file."""
+        row = conn.execute(
+            "SELECT receipt_json FROM runs WHERE run_id=? AND status='completed'", (run_id,)
+        ).fetchone()
+        if row is None:
+            raise PermissionError("Missing completed run")
+        receipt = parse_strict_json(row[0])
+        origins = {run_id}
+        if receipt.get("cache_hit"):
+            origins.add(receipt["cache_source_run_id"])
+        published = self.completed_output_bindings(conn)
+        required = {binding for binding in published if binding[0] in origins}
+        if required:
+            refs = {ref for _, aid, path in required for ref in (aid, path)}
+            self._verification_dag.check_unpublished_inputs(refs, published, verify=required)
+
+    def require_no_unpublished_input(
+        self, reference: str, *, conn: sqlite3.Connection | None = None
+    ) -> None:
+        """Check raw paths and registered IDs even when no executor is involved."""
+        ref = reference.strip()
+        if not ref or "\x00" in ref:
+            raise ValueError("Invalid input reference")
+        dag = self._verification_dag
+        resolved = (dag.output_workspace / ref).resolve()
+        refs = {ref}
+        if resolved.is_relative_to(dag.output_workspace):
+            refs.add(resolved.relative_to(dag.output_workspace).as_posix())
+        with self._use_conn(conn) as current:
+            row = current.execute(
+                "SELECT relative_path FROM artifacts WHERE artifact_id=?", (ref,)
+            ).fetchone()
+            if row is not None:
+                refs.add(row[0])
+            published = self.completed_output_bindings(current)
+            verify = {b for b in published if b[1] in refs or b[2] in refs}
+            dag.check_unpublished_inputs(refs, published, verify=verify)
 
     def require_publishable_outputs(
         self, conn: sqlite3.Connection, output_ids: tuple[str, ...]
