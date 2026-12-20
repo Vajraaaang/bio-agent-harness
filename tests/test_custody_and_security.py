@@ -78,37 +78,41 @@ class _L1Workflow:
             ledger=self.ledger,
             dag=self.daemon.dag,
             policy=self.daemon.policy,
-            tier1_handlers={"bulk_de": self._synthetic_table},
+            tier1_handlers={"bulk_de": self.service.handle_bulk_de},
         )
 
     def close(self) -> None:
         self.daemon.close()
 
-    def _synthetic_table(self) -> dict[str, Any]:
-        tid, _, digest = self.service.save_result_table(
-            "synthetic",
-            [
-                dict(
-                    feature_id="fixture",
-                    status="estimated",
-                    effect=0.0,
-                    se=1.0,
-                    p_value=1.0,
-                    q_value=1.0,
-                )
-            ],
-            session_id="s1",
-        )
-        return dict(
-            table_id=tid,
-            table_sha256=digest,
-            model="gaussian_ols",
-            measurement_class="continuous_normalized",
-            count_1_verified=False,
-        )
-
     def run(self, aim: str, plan: str) -> str:
+        # Bind the same expression and metadata a DE reviewer will replay.
+        # Use real estimates, including a measured all-zero prefilter.
+        import numpy as np
+        import pandas as pd
+
+        samples = [f"{plan}_s{i}" for i in range(8)]
+        matrix = np.random.default_rng(501).negative_binomial(10, 0.25, (64, 8))
+        matrix[:5, 4:] *= 3
+        matrix[-1] = 0
+        frame = pd.DataFrame(matrix, columns=samples)
+        frame.insert(0, "gene_id", [f"g{i}" for i in range(len(frame))])
+        expr, meta = f"{plan}_matrix.csv", f"{plan}_units.csv"
+        frame.to_csv(self.service.workspace / expr, index=False)
+        pd.DataFrame(
+            {
+                "sample_id": samples,
+                "donor_id": [f"D{i}" for i in range(8)],
+                "arm": ["a"] * 4 + ["b"] * 4,
+            }
+        ).to_csv(self.service.workspace / meta, index=False)
         request = ExecutionRequest(
+            parameters={
+                "expression": expr,
+                "metadata": meta,
+                "formula": "~ arm",
+                "target_term": "arm",
+                "unit_column": "donor_id",
+            },
             session_id="s1",
             branch_id="s1:main",
             plan_id=plan,
