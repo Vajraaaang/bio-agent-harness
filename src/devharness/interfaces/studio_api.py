@@ -1131,6 +1131,12 @@ class _StudioHandlers:
             return self._err(404, "MISSING_FILE", str(exc))
         except PermissionError as exc:
             return self._err(409, "INTEGRITY_ERROR", str(exc))
+        except (ValueError, RuntimeError, sqlite3.Error):
+            # Relational or DAG inconsistency may be found before a table is opened.
+            return JSONResponse(
+                {"ok": False, "error_code": "INTEGRITY_ERROR", "clinical_release_allowed": False},
+                status_code=409,
+            )
 
     async def index_page(self, request: Request) -> Response:
         nonce = getattr(request.state, "csp_nonce", "")

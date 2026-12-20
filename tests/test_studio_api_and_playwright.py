@@ -901,29 +901,6 @@ def test_studio_p1_8_and_p2_host_export_upload_sessions_tuple_scrub() -> None:
             assert conf_hdr["tested_universe_size"] == n_genes
             assert conf_run["run_id"] != exp_run["run_id"]
 
-            # Non-dict receipt_json ("[]") with matching sha -> 403 RECEIPT_TAMPERED
-            db_path = ws / ".devharness-daemon" / "devharness.sqlite3"
-            raw_conn = sqlite3.connect(db_path)
-            try:
-                trig_sql = str(
-                    raw_conn.execute(
-                        "SELECT sql FROM sqlite_master WHERE type='trigger' "
-                        "AND name='runs_no_update_terminal'"
-                    ).fetchone()[0]
-                )
-                raw_conn.execute("DROP TRIGGER runs_no_update_terminal")
-                raw_conn.execute(
-                    "UPDATE runs SET receipt_json = ?, receipt_sha256 = ? WHERE run_id = ?",
-                    ("[]", sha256_json([]), exp_run["run_id"]),
-                )
-                raw_conn.execute(trig_sql)
-                raw_conn.commit()
-            finally:
-                raw_conn.close()
-            r_nondict = client.get(f"/api/sessions/s_studio/runs/{exp_run['run_id']}")
-            assert r_nondict.status_code == 403
-            assert r_nondict.json()["error_code"] == "RECEIPT_TAMPERED"
-
             # Stage 2 (#109 P1 #1): abstained aim (E6 -> E_ABSTAIN) MUST NOT elevate /export
             r_abs = client.post(
                 "/api/sessions/s_studio/aims/aim_1/transition",
@@ -1069,6 +1046,44 @@ def test_studio_p1_8_and_p2_host_export_upload_sessions_tuple_scrub() -> None:
                 ).status_code
                 == 400
             )
+            # Non-dict receipt_json ("[]") with matching sha -> 403 RECEIPT_TAMPERED
+            db_path = ws / ".devharness-daemon" / "devharness.sqlite3"
+            raw_conn = sqlite3.connect(db_path)
+            try:
+                trig_sql = str(
+                    raw_conn.execute(
+                        "SELECT sql FROM sqlite_master WHERE type='trigger' "
+                        "AND name='runs_no_update_terminal'"
+                    ).fetchone()[0]
+                )
+                raw_conn.execute("DROP TRIGGER runs_no_update_terminal")
+                raw_conn.execute(
+                    "UPDATE runs SET receipt_json = ?, receipt_sha256 = ? WHERE run_id = ?",
+                    ("[]", sha256_json([]), exp_run["run_id"]),
+                )
+                raw_conn.execute(trig_sql)
+                raw_conn.commit()
+            finally:
+                raw_conn.close()
+            r_nondict = client.get(f"/api/sessions/s_studio/runs/{exp_run['run_id']}")
+            assert r_nondict.status_code == 403
+            assert r_nondict.json()["error_code"] == "RECEIPT_TAMPERED"
+
+            # A corrupt receipt fences the current publication chain. Check
+            # the earlier legitimate export separately from this refusal.
+            broken = client.post(
+                "/api/sessions/s_studio/export",
+                json={
+                    "artifact_id": conf_run["payload"]["table_id"],
+                    "format": "svg",
+                    "aim_id": "aim_1",
+                    "run_id": conf_run["run_id"],
+                },
+                headers=orig_hdr,
+            )
+            assert broken.status_code == 409
+            assert broken.json()["error_code"] == "INTEGRITY_ERROR"
+
             raw_conn2 = sqlite3.connect(db_path)
             try:
                 raw_conn2.execute("DROP TRIGGER runs_no_update_terminal")
