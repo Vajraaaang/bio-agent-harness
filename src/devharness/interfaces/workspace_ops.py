@@ -3175,6 +3175,35 @@ class WorkspaceKernelService:
                 holds.append(NO_ESTIMATE)
         return binding, estimate_census
 
+    def _review_aim(self, session_id: str, aim_id: str) -> dict[str, Any]:
+        """Read the proposed claim, preserving the original question digest and design."""
+        with self.ledger.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM aims WHERE session_id=? AND aim_id=?", (session_id, aim_id)
+            ).fetchone()
+            events = conn.execute(
+                "SELECT payload_json FROM events WHERE session_id=? AND kind='aim_proposed'",
+                (session_id,),
+            ).fetchall()
+        proposed = [
+            ev
+            for e in events
+            if (ev := self._safe_dict_json(e["payload_json"])).get("aim_id") == aim_id
+        ]
+        if row is None or len(proposed) != 1:
+            return {}
+        event = proposed[0]
+        definition = self._safe_dict_json(row["definition_json"])
+        if (
+            any(event.get(k) != row[k] for k in ("branch_id", "kind", "claim_type", "estimand"))
+            or event.get("question_sha256") != sha256_bytes(row["question"].encode())
+            or event.get("definition_sha256") != sha256_json(definition)
+            or not row["question"].strip()
+            or not row["estimand"].strip()
+        ):
+            return {}
+        return {**event, "design_kind": definition.get("design_kind", "observational")}
+
     def run_critic_review(
         self,
         *,
@@ -3210,6 +3239,12 @@ class WorkspaceKernelService:
             requested_tier=requested_tier,
             forking_paths_audit=primary_fp_audit,
         )
+        aim = self._review_aim(session_id, aim_id)
+        if claim_type == "perturbation_causal":
+            # Legacy DE has no verified intervention-assignment evidence.
+            holds.append("critic_requires_verified_perturbation_assignment")
+        if aim.get("claim_type") != claim_type or aim.get("design_kind") != design_kind:
+            holds.append("critic_claim_or_design_disagrees_with_original_aim")
         if requested_tier in ("L2", "L3") and plan_purpose != "confirmatory":
             holds.append("confirmatory_plan_required_for_L2_L3")
         primary_rows: list[dict[str, Any]] = []
@@ -3266,6 +3301,9 @@ class WorkspaceKernelService:
             "review_id": review_id,
             "session_id": session_id,
             "aim_id": aim_id,
+            "claim_type": claim_type,
+            "design_kind": design_kind,
+            "reviewed_aim_sha256": sha256_json(aim),
             "run_id": run_id,
             "retirement_policy": POLICY,
             "branch_id": binding["run_branch_id"],
