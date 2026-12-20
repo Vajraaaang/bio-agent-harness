@@ -5,18 +5,26 @@ from __future__ import annotations
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 import pytest
-from tests import test_retirement_ports as ports
-from tests.test_retirement_ports import _approved_run, _call, _prepare, _signers
-from tests.test_v2_audit_regressions import _seed_scrna_h5ad_with_pseudobulk
 
 from devharness.custody.canonical import canonical_json_str, sha256_json, utc_now_iso
 from devharness.custody.epistemic import transition_aim
 from devharness.interfaces.mcp_server import DevHarnessMcpController
 from devharness.interfaces.workspace_ops import WorkspaceKernelService
+
+# Mypy discovers these standalone files relative to tests/. The repository's
+# pytest importlib mode imports them under the tests namespace at runtime.
+if TYPE_CHECKING:
+    import test_retirement_ports as ports
+    from test_retirement_ports import _approved_run, _call, _prepare, _signers
+    from test_v2_audit_regressions import _seed_scrna_h5ad_with_pseudobulk
+else:
+    from tests import test_retirement_ports as ports
+    from tests.test_retirement_ports import _approved_run, _call, _prepare, _signers
+    from tests.test_v2_audit_regressions import _seed_scrna_h5ad_with_pseudobulk
 
 ctrl = ports.ctrl
 

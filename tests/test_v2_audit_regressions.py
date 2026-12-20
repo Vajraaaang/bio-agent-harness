@@ -2821,6 +2821,7 @@ def test_p0_1_all_4_l3_bypass_vectors_p1_8_mcp_and_p2_hardening() -> None:
                             "unit_column": "donor_id",
                             "cell_type_column": "cell_type",
                             "target_cell_type": "T_cell",
+                            "covariates": ["batch"],
                         },
                     },
                 )[0].text  # type: ignore[union-attr]
@@ -2837,6 +2838,7 @@ def test_p0_1_all_4_l3_bypass_vectors_p1_8_mcp_and_p2_hardening() -> None:
                     "unit_column": "donor_id",
                     "cell_type_column": "cell_type",
                     "target_cell_type": "T_cell",
+                    "covariates": ["batch"],
                 },
                 design_regime="two_arm_donor_pseudobulk",
             )

@@ -326,3 +326,21 @@ def test_uncommitted_copy_of_real_receipt_cannot_enter_history(trial: Exploratio
     assert t.calls == 1
     t.rewind(run.dag_node_sha256)
     assert t.executor.execute_tier1(t.request).cache_hit
+
+
+def test_retained_result_without_timestamp_is_still_a_runtime_orphan(trial: Exploration) -> None:
+    t = trial
+    run = t.executor.execute_tier1(t.request)
+    receipt = t.dag.read_node(run.dag_node_sha256)["payload"]
+    alias = t.dag.record(
+        kind="run_completed", payload={k: v for k, v in receipt.items() if k != "recorded_at"}
+    )
+    assert "result_sha256" in receipt
+    assert t.dag.verify_root() == (True, 2)
+    child = t.request.model_copy(update={"use_cache": False, "parent_run_id": run.run_id})
+    with pytest.raises(ValueError, match="Missing ledger event for DAG run publication"):
+        t.executor.execute_tier1(child)
+    assert t.calls == 1 and t.dag.head() == alias
+    t.rewind(run.dag_node_sha256)
+    assert t.executor.execute_tier1(child).status == "completed"
+    assert t.calls == 2
