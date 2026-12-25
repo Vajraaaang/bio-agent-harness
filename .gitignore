@@ -1,0 +1,57 @@
+# Python & tooling
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+.hypothesis/
+
+# Environments & packaging
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+.uv-cache/
+
+# SQLite & study runtime state
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+
+# Local study scratch & downloaded public GEO/RNA-seq data
+studies/
+scratch/
+work/
+data/geo/
+data/public/
+*.h5ad
+*.h5
+*.zarr/
+*.rds
+*.fastq
+*.fastq.gz
+*.fq
+*.fq.gz
+*.bam
+*.bai
+
+# macOS & editor files
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+*.swp
+*.swo
+.idea/
+.vscode/

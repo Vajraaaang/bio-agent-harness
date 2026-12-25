@@ -1,0 +1,37 @@
+[build-system]
+requires = ["uv_build>=0.11,<0.12"]
+build-backend = "uv_build"
+
+[project]
+name = "rna-harness"
+version = "0.1.0"
+description = "Local RNA-seq study ledger and content-addressed artifact store"
+requires-python = ">=3.12"
+dependencies = [
+    "mcp>=1.20,<2",
+    "pydantic>=2.5,<3",
+    "numpy>=1.26",
+    "scipy>=1.12",
+    "patsy>=1",
+    "pyarrow>=16",
+    "h5py>=3.11",
+    "hdf5plugin>=5",
+    "zarr>=3",
+    "pydeseq2>=0.5.4,<0.6",
+    "pandas>=2.2",
+    "statsmodels>=0.14",
+    "psutil>=6",
+]
+
+[project.scripts]
+rna-harness = "rna_harness.mcp.server:main"
+
+[dependency-groups]
+dev = ["types-psutil", "mypy", "pytest", "ruff"]
+image = ["scanpy>=1.11", "anndata>=0.11"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.pytest.ini_options]
+filterwarnings = ["error"]
